@@ -1,0 +1,202 @@
+// SPDX-License-Identifier: BSD-3-Clause
+#![targets("x86_64-linux")]
+#![total]
+
+//! Optimized branchless scalar and 8-wide AVX2 SIMD (`u32x8`) FP32 -> FP8
+//! (E4M3 and E5M2) kernels, proved bit-exact against `cutlass_base`'s upstream
+//! branchy specification over all 2^32 IEEE-754 binary32 inputs (0 axioms).
+
+use core::simd::prelude::*;
+use dsp_core::{load_u32x8, store_u8x16};
+
+ghost { from native.List use get_or };
+
+// ============================================================================
+// 1. Branchless scalar kernels (proved == upstream spec over all u32)
+// ============================================================================
+
+#[inline(always)]
+pub fn convert_f32_to_e4m3_branchless(s: u32) -> u8
+    ensures value { result ≡ specs.f32_to_e4m3_upstream s }
+{
+    let sign: u32 = (s >> 24) & 0x80;
+    let abs_s: u32 = s & 0x7fff_ffff;
+    let x: u32 = if abs_s < 0x43e0_0000 { abs_s } else { 0x43e0_0000 };
+
+    let exp_f32: u32 = x >> 23;
+    let e0: u32 = if exp_f32 > 116 { exp_f32 } else { 116 };
+    let e: u32 = if e0 < 121 { e0 } else { 121 };
+    let sh: u32 = 141 - e;
+
+    let base: u32 = if x < 0x3c80_0000 {
+        (x & 0x7f_ffff) | 0x80_0000
+    } else {
+        x - 0x3c00_0000
+    };
+
+    let lsb: u32 = (base >> sh) & 1;
+    let round_bias: u32 = (1u32 << (sh - 1)) - 1;
+    let u: u32 = (base + round_bias + lsb) >> sh;
+
+    let res: u32 = if abs_s > 0x7f80_0000 { 0x7f } else { sign | u };
+    res as u8
+}
+
+#[inline(always)]
+pub fn convert_f32_to_e5m2_branchless(s: u32) -> u8
+    ensures value { result ≡ specs.f32_to_e5m2_upstream s }
+{
+    let sign: u32 = (s >> 24) & 0x80;
+    let abs_s: u32 = s & 0x7fff_ffff;
+    let x: u32 = if abs_s < 0x4760_0000 { abs_s } else { 0x4760_0000 };
+
+    let exp_f32: u32 = x >> 23;
+    let e0: u32 = if exp_f32 > 109 { exp_f32 } else { 109 };
+    let e: u32 = if e0 < 113 { e0 } else { 113 };
+    let sh: u32 = 134 - e;
+
+    let base: u32 = if x < 0x3880_0000 {
+        (x & 0x7f_ffff) | 0x80_0000
+    } else {
+        x - 0x3800_0000
+    };
+
+    let lsb: u32 = (base >> sh) & 1;
+    let round_bias: u32 = (1u32 << (sh - 1)) - 1;
+    let u: u32 = (base + round_bias + lsb) >> sh;
+
+    let res: u32 = if abs_s > 0x7f80_0000 { 0x7f } else { sign | u };
+    res as u8
+}
+
+// ============================================================================
+// 2. 8-wide AVX2 SIMD u32x8 kernels
+// ============================================================================
+
+#[inline(always)]
+fn convert_f32_to_e4m3_u32x8(v: u32x8) -> [u8; 8]
+    ensures value {
+        (l : ℕ) → l < 8 → get_or result l 0 ≡ specs.f32_to_e4m3_upstream (get_or v l 0)
+    }
+{
+    let sign = (v >> u32x8::splat(24)) & u32x8::splat(0x80);
+    let abs_s = v & u32x8::splat(0x7fff_ffff);
+    let x = abs_s.simd_min(u32x8::splat(0x43e0_0000));
+    let exp_f32 = x >> u32x8::splat(23);
+    let e = exp_f32.simd_max(u32x8::splat(116)).simd_min(u32x8::splat(121));
+    let sh = u32x8::splat(141) - e;
+    let sub_base = (x & u32x8::splat(0x7f_ffff)) | u32x8::splat(0x80_0000);
+    let norm_base = x - u32x8::splat(0x3c00_0000);
+    let base = x.simd_lt(u32x8::splat(0x3c80_0000)).select(sub_base, norm_base);
+    let lsb = (base >> sh) & u32x8::splat(1);
+    let round_bias = (u32x8::splat(1) << (sh - u32x8::splat(1))) - u32x8::splat(1);
+    let u = (base + round_bias + lsb) >> sh;
+    let is_nan = u32x8::splat(0x7f80_0000).simd_lt(abs_s);
+    let res = is_nan.select(u32x8::splat(0x7f), sign | u);
+    res.cast::<u8>().to_array()
+}
+
+#[inline(always)]
+fn convert_f32_to_e5m2_u32x8(v: u32x8) -> [u8; 8]
+    ensures value {
+        (l : ℕ) → l < 8 → get_or result l 0 ≡ specs.f32_to_e5m2_upstream (get_or v l 0)
+    }
+{
+    let sign = (v >> u32x8::splat(24)) & u32x8::splat(0x80);
+    let abs_s = v & u32x8::splat(0x7fff_ffff);
+    let x = abs_s.simd_min(u32x8::splat(0x4760_0000));
+    let exp_f32 = x >> u32x8::splat(23);
+    let e = exp_f32.simd_max(u32x8::splat(109)).simd_min(u32x8::splat(113));
+    let sh = u32x8::splat(134) - e;
+    let sub_base = (x & u32x8::splat(0x7f_ffff)) | u32x8::splat(0x80_0000);
+    let norm_base = x - u32x8::splat(0x3800_0000);
+    let base = x.simd_lt(u32x8::splat(0x3880_0000)).select(sub_base, norm_base);
+    let lsb = (base >> sh) & u32x8::splat(1);
+    let round_bias = (u32x8::splat(1) << (sh - u32x8::splat(1))) - u32x8::splat(1);
+    let u = (base + round_bias + lsb) >> sh;
+    let is_nan = u32x8::splat(0x7f80_0000).simd_lt(abs_s);
+    let res = is_nan.select(u32x8::splat(0x7f), sign | u);
+    res.cast::<u8>().to_array()
+}
+
+// ============================================================================
+// 3. Vectorized 16-wide batch entrypoints (2x u32x8 -> 1x u8x16 store + tail)
+// ============================================================================
+
+#[inline(never)]
+pub fn convert_f32_to_e4m3_opt(src: &[u32], dst: &mut [u8])
+    requires { length src.now ≡ length dst.old }
+    ensures len { length dst.new ≡ length dst.old }
+    ensures vals {
+        (k : ℕ) → k < length src.now →
+            get_or dst.new k 0 ≡ specs.f32_to_e4m3_upstream (get_or src.now k 0)
+    }
+{
+    let n = src.len();
+    let mut i: usize = 0;
+    'main: while i + 16 <= n {
+        let a0 = convert_f32_to_e4m3_u32x8(load_u32x8(src, i));
+        let a1 = convert_f32_to_e4m3_u32x8(load_u32x8(src, i + 8));
+        let out = u8x16::from_array([
+            a0[0], a0[1], a0[2], a0[3], a0[4], a0[5], a0[6], a0[7],
+            a1[0], a1[1], a1[2], a1[3], a1[4], a1[5], a1[6], a1[7],
+        ]);
+        store_u8x16(dst, i, out);
+        i += 16;
+    }
+    'tail: while i < n {
+        dst[i] = convert_f32_to_e4m3_branchless(src[i]);
+        i += 1;
+    }
+}
+
+#[inline(never)]
+pub fn convert_f32_to_e5m2_opt(src: &[u32], dst: &mut [u8])
+    requires { length src.now ≡ length dst.old }
+    ensures len { length dst.new ≡ length dst.old }
+    ensures vals {
+        (k : ℕ) → k < length src.now →
+            get_or dst.new k 0 ≡ specs.f32_to_e5m2_upstream (get_or src.now k 0)
+    }
+{
+    let n = src.len();
+    let mut i: usize = 0;
+    'main: while i + 16 <= n {
+        let a0 = convert_f32_to_e5m2_u32x8(load_u32x8(src, i));
+        let a1 = convert_f32_to_e5m2_u32x8(load_u32x8(src, i + 8));
+        let out = u8x16::from_array([
+            a0[0], a0[1], a0[2], a0[3], a0[4], a0[5], a0[6], a0[7],
+            a1[0], a1[1], a1[2], a1[3], a1[4], a1[5], a1[6], a1[7],
+        ]);
+        store_u8x16(dst, i, out);
+        i += 16;
+    }
+    'tail: while i < n {
+        dst[i] = convert_f32_to_e5m2_branchless(src[i]);
+        i += 1;
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn test_opt_eq_base_parity()
+    panics_only_if { ⊤ }
+{
+    let inputs: [u32; 19] = [
+        0x0000_0000, 0x8000_0000, 0x2d00_0001, 0xad00_0001,
+        0x2900_0001, 0xa900_0001, 0x3a80_0000, 0x3a80_0001,
+        0x3700_0000, 0x3700_0001, 0x3c7f_ffff, 0x3c80_0000,
+        0x3f80_0000, 0x43d8_0000, 0x43e0_0000, 0x43f0_0000,
+        0x4760_0000, 0x7f80_0000, 0xffc0_0001,
+    ];
+    let mut b4: [u8; 19] = [0; 19];
+    let mut o4: [u8; 19] = [0; 19];
+    let mut b5: [u8; 19] = [0; 19];
+    let mut o5: [u8; 19] = [0; 19];
+    cutlass_base::convert_f32_to_e4m3_base(&inputs, &mut b4);
+    convert_f32_to_e4m3_opt(&inputs, &mut o4);
+    cutlass_base::convert_f32_to_e5m2_base(&inputs, &mut b5);
+    convert_f32_to_e5m2_opt(&inputs, &mut o5);
+    assert!(b4 == o4);
+    assert!(b5 == o5);
+}

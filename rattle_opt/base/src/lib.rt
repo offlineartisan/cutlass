@@ -1,0 +1,210 @@
+// SPDX-License-Identifier: BSD-3-Clause
+#![targets("x86_64-linux")]
+#![total]
+
+//! Baseline Rattle kernels modeling NVIDIA CUTLASS's upstream branchy
+//! `float8_base<T>::convert_float_to_fp8` (E4M3 and E5M2), with unsigned
+//! bit-masking (`1u32 << rshift`) for total UB-free semantics.
+
+ghost { from native.List use get_or };
+
+#[inline(always)]
+fn finish_e4m3_round(sign: u32, u0: u32, mantissa: u32, sticky_bit: bool) -> u8
+    requires { (sign ≤ 128) × (u0 ≤ 126) }
+    ensures value {
+        let rbit = bit_and (mantissa / 524288) 1 in
+        let sticky = sticky_bit || not (eqb (bit_and mantissa 524287) 0) in
+        let inc = (eqb rbit 1 && sticky) || (eqb rbit 1 && eqb (bit_and u0 1) 1) in
+        let u1 = cond inc (u0 + 1) u0 in
+        let u2 = cond (ltb 126 u1) (bit_or sign 126) u1 in
+        result ≡ bit_or u2 sign
+    }
+{
+    let round_bit: u32 = (mantissa >> 19) & 1;
+    let low_sticky: bool = (mantissa & 0x7_ffff) != 0;
+    let sticky: bool = sticky_bit || low_sticky;
+    let inc: bool = (round_bit == 1 && sticky) || (round_bit == 1 && (u0 & 1) == 1);
+    let u1: u32 = if inc { u0 + 1 } else { u0 };
+    let u2: u32 = if u1 > 0x7e { sign | 0x7e } else { u1 };
+    (u2 | sign) as u8
+}
+
+#[inline(always)]
+fn finish_e5m2_round(sign: u32, u0: u32, mantissa: u32, sticky_bit: bool) -> u8
+    requires { (sign ≤ 128) × (u0 ≤ 126) }
+    ensures value {
+        let rbit = bit_and (mantissa / 1048576) 1 in
+        let sticky = sticky_bit || not (eqb (bit_and mantissa 1048575) 0) in
+        let inc = (eqb rbit 1 && sticky) || (eqb rbit 1 && eqb (bit_and u0 1) 1) in
+        let u1 = cond inc (u0 + 1) u0 in
+        let u2 = cond (ltb 123 u1) (bit_or sign 123) u1 in
+        result ≡ bit_or u2 sign
+    }
+{
+    let round_bit: u32 = (mantissa >> 20) & 1;
+    let low_sticky: bool = (mantissa & 0xf_ffff) != 0;
+    let sticky: bool = sticky_bit || low_sticky;
+    let inc: bool = (round_bit == 1 && sticky) || (round_bit == 1 && (u0 & 1) == 1);
+    let u1: u32 = if inc { u0 + 1 } else { u0 };
+    let u2: u32 = if u1 > 0x7b { sign | 0x7b } else { u1 };
+    (u2 | sign) as u8
+}
+
+#[inline(always)]
+pub fn convert_f32_to_e4m3_scalar(s: u32) -> u8
+    ensures value { result ≡ specs.f32_to_e4m3_upstream s }
+{
+    let sign: u32 = (s >> 24) & 0x80;
+    let abs_s: u32 = s & 0x7fff_ffff;
+    let exp_raw: u32 = (s >> 23) & 0xff;
+    let mant0: u32 = s & 0x7f_ffff;
+
+    if abs_s > 0x7f80_0000 {
+        return 0x7f;
+    }
+    if abs_s == 0x7f80_0000 {
+        return (sign | 0x7e) as u8;
+    }
+
+    if exp_raw >= 121 && exp_raw <= 134 {
+        let u0: u32 = ((exp_raw - 120) << 3) | (mant0 >> 20);
+        finish_e4m3_round(sign, u0, mant0, false)
+    } else if exp_raw < 121 {
+        let rshift: u32 = 121 - exp_raw;
+        if rshift < 32 {
+            let sig: u32 = mant0 | 0x80_0000;
+            let mask: u32 = (1u32 << rshift) - 1;
+            let sticky_bit: bool = (sig & mask) != 0;
+            let mant_s: u32 = sig >> rshift;
+            let u0: u32 = (mant_s >> 20) & 0x7;
+            finish_e4m3_round(sign, u0, mant_s, sticky_bit)
+        } else {
+            finish_e4m3_round(sign, 0, 0, false)
+        }
+    } else if exp_raw == 135 {
+        let mtmp: u32 = mant0 >> 20;
+        if mtmp < 7 {
+            let u0: u32 = (15u32 << 3) | mtmp;
+            finish_e4m3_round(sign, u0, mant0, false)
+        } else {
+            (sign | 0x7e) as u8
+        }
+    } else {
+        (sign | 0x7e) as u8
+    }
+}
+
+#[inline(always)]
+pub fn convert_f32_to_e5m2_scalar(s: u32) -> u8
+    ensures value { result ≡ specs.f32_to_e5m2_upstream s }
+{
+    let sign: u32 = (s >> 24) & 0x80;
+    let abs_s: u32 = s & 0x7fff_ffff;
+    let exp_raw: u32 = (s >> 23) & 0xff;
+    let mant0: u32 = s & 0x7f_ffff;
+
+    if abs_s > 0x7f80_0000 {
+        return 0x7f;
+    }
+    if abs_s == 0x7f80_0000 {
+        return (sign | 0x7b) as u8;
+    }
+
+    if exp_raw >= 113 && exp_raw <= 142 {
+        let u0: u32 = ((exp_raw - 112) << 2) | (mant0 >> 21);
+        finish_e5m2_round(sign, u0, mant0, false)
+    } else if exp_raw < 113 {
+        let rshift: u32 = 113 - exp_raw;
+        if rshift < 32 {
+            let sig: u32 = mant0 | 0x80_0000;
+            let mask: u32 = (1u32 << rshift) - 1;
+            let sticky_bit: bool = (sig & mask) != 0;
+            let mant_s: u32 = sig >> rshift;
+            let u0: u32 = (mant_s >> 21) & 0x3;
+            finish_e5m2_round(sign, u0, mant_s, sticky_bit)
+        } else {
+            finish_e5m2_round(sign, 0, 0, false)
+        }
+    } else if exp_raw == 143 {
+        let mtmp: u32 = mant0 >> 21;
+        if mtmp < 3 {
+            let u0: u32 = (31u32 << 2) | mtmp;
+            finish_e5m2_round(sign, u0, mant0, false)
+        } else {
+            (sign | 0x7b) as u8
+        }
+    } else {
+        (sign | 0x7b) as u8
+    }
+}
+
+#[inline(never)]
+pub fn convert_f32_to_e4m3_base(src: &[u32], dst: &mut [u8])
+    requires { length src.now ≡ length dst.old }
+    ensures len { length dst.new ≡ length dst.old }
+    ensures vals {
+        (k : ℕ) → k < length src.now →
+            get_or dst.new k 0 ≡ specs.f32_to_e4m3_upstream (get_or src.now k 0)
+    }
+{
+    let n = src.len();
+    let mut i: usize = 0;
+    'main: while i < n {
+        dst[i] = convert_f32_to_e4m3_scalar(src[i]);
+        i += 1;
+    }
+}
+
+#[inline(never)]
+pub fn convert_f32_to_e5m2_base(src: &[u32], dst: &mut [u8])
+    requires { length src.now ≡ length dst.old }
+    ensures len { length dst.new ≡ length dst.old }
+    ensures vals {
+        (k : ℕ) → k < length src.now →
+            get_or dst.new k 0 ≡ specs.f32_to_e5m2_upstream (get_or src.now k 0)
+    }
+{
+    let n = src.len();
+    let mut i: usize = 0;
+    'main: while i < n {
+        dst[i] = convert_f32_to_e5m2_scalar(src[i]);
+        i += 1;
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn test_base_edge_cases()
+    panics_only_if { ⊤ }
+{
+    assert_eq!(convert_f32_to_e4m3_scalar(0x0000_0000), 0x00);
+    assert_eq!(convert_f32_to_e4m3_scalar(0x8000_0000), 0x80);
+    assert_eq!(convert_f32_to_e5m2_scalar(0x0000_0000), 0x00);
+    assert_eq!(convert_f32_to_e5m2_scalar(0x8000_0000), 0x80);
+
+    assert_eq!(convert_f32_to_e4m3_scalar(0x2d00_0001), 0x00);
+    assert_eq!(convert_f32_to_e4m3_scalar(0xad00_0001), 0x80);
+    assert_eq!(convert_f32_to_e5m2_scalar(0x2900_0001), 0x00);
+    assert_eq!(convert_f32_to_e5m2_scalar(0xa900_0001), 0x80);
+
+    assert_eq!(convert_f32_to_e4m3_scalar(0x3a80_0000), 0x00);
+    assert_eq!(convert_f32_to_e4m3_scalar(0x3a80_0001), 0x01);
+    assert_eq!(convert_f32_to_e5m2_scalar(0x3700_0000), 0x00);
+    assert_eq!(convert_f32_to_e5m2_scalar(0x3700_0001), 0x01);
+
+    assert_eq!(convert_f32_to_e4m3_scalar(0x43e0_0000), 0x7e);
+    assert_eq!(convert_f32_to_e4m3_scalar(0xc3e0_0000), 0xfe);
+    assert_eq!(convert_f32_to_e4m3_scalar(0x43f0_0000), 0x7e);
+    assert_eq!(convert_f32_to_e4m3_scalar(0x7f80_0000), 0x7e);
+    assert_eq!(convert_f32_to_e4m3_scalar(0xff80_0000), 0xfe);
+    assert_eq!(convert_f32_to_e4m3_scalar(0x7fc0_0000), 0x7f);
+    assert_eq!(convert_f32_to_e4m3_scalar(0xffc0_0000), 0x7f);
+
+    assert_eq!(convert_f32_to_e5m2_scalar(0x4760_0000), 0x7b);
+    assert_eq!(convert_f32_to_e5m2_scalar(0xc760_0000), 0xfb);
+    assert_eq!(convert_f32_to_e5m2_scalar(0x4780_0000), 0x7b);
+    assert_eq!(convert_f32_to_e5m2_scalar(0x7f80_0000), 0x7b);
+    assert_eq!(convert_f32_to_e5m2_scalar(0xff80_0000), 0xfb);
+    assert_eq!(convert_f32_to_e5m2_scalar(0x7fc0_0000), 0x7f);
+    assert_eq!(convert_f32_to_e5m2_scalar(0xffc0_0000), 0x7f);
+}

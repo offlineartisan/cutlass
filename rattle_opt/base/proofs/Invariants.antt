@@ -1,0 +1,30 @@
+-- SPDX-License-Identifier: BSD-3-Clause
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.cutlass_base.crate.given use
+    convert_f32_to_e4m3_base-given, convert_f32_to_e5m2_base-given
+from Rattle.cutlass_base.specs use f32_to_e4m3_upstream, f32_to_e5m2_upstream
+from native.List use get_or, length
+from std.Path use ◌≡◌
+
+abbrev pub convert_f32_to_e4m3_base {𝓁} : convert_f32_to_e4m3_base-given {𝓁, _}
+convert_f32_to_e4m3_base = record {
+  main = λ now.
+    (now.i ≤ length now.args.src.now)
+    × (length now.dst.old ≡ length now.args.src.now)
+    × ((k : ℕ) → k < now.i →
+        get_or now.dst.old k 0 ≡ f32_to_e4m3_upstream (get_or now.args.src.now k 0));
+  main-measure = λ now. length now.args.src - now.i;
+}
+
+abbrev pub convert_f32_to_e5m2_base {𝓁} : convert_f32_to_e5m2_base-given {𝓁, _}
+convert_f32_to_e5m2_base = record {
+  main = λ now.
+    (now.i ≤ length now.args.src.now)
+    × (length now.dst.old ≡ length now.args.src.now)
+    × ((k : ℕ) → k < now.i →
+        get_or now.dst.old k 0 ≡ f32_to_e5m2_upstream (get_or now.args.src.now k 0));
+  main-measure = λ now. length now.args.src - now.i;
+}

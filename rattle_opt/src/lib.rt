@@ -1,0 +1,34 @@
+// SPDX-License-Identifier: BSD-3-Clause
+#![targets("x86_64-linux")]
+#![total]
+
+//! C ABI bridge exposing proved baseline and AVX2-vectorized FP32 -> FP8
+//! (E4M3 / E5M2) kernels for direct C++ FFI parity and benchmark verification.
+
+#[unsafe(no_mangle)]
+pub extern "C" fn cutlass_f32_to_e4m3_base(src: &[u32], dst: &mut [u8])
+    requires { length src.now ≡ length dst.old }
+{
+    cutlass_base::convert_f32_to_e4m3_base(src, dst);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn cutlass_f32_to_e4m3_opt(src: &[u32], dst: &mut [u8])
+    requires { length src.now ≡ length dst.old }
+{
+    cutlass_opt::convert_f32_to_e4m3_opt(src, dst);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn cutlass_f32_to_e5m2_base(src: &[u32], dst: &mut [u8])
+    requires { length src.now ≡ length dst.old }
+{
+    cutlass_base::convert_f32_to_e5m2_base(src, dst);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn cutlass_f32_to_e5m2_opt(src: &[u32], dst: &mut [u8])
+    requires { length src.now ≡ length dst.old }
+{
+    cutlass_opt::convert_f32_to_e5m2_opt(src, dst);
+}

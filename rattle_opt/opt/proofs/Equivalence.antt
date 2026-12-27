@@ -1,0 +1,301 @@
+-- SPDX-License-Identifier: BSD-3-Clause
+-- Universal 0-axiom equivalence theorems over all 2^32 IEEE-754 binary32 bit patterns:
+--   f32_to_e4m3_branchless s == f32_to_e4m3_upstream s
+--   f32_to_e5m2_branchless s == f32_to_e5m2_upstream s
+
+from Prim.Native.Nat use bit_and, bit_or, max, min, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.cutlass_base.specs use
+    f32_abs, f32_exp_raw, f32_mant, f32_sign_fp8,
+    f32_to_e4m3_branchless, f32_to_e4m3_upstream,
+    f32_to_e5m2_branchless, f32_to_e5m2_upstream
+from native.Bits use
+    bit_and-two-pow, bit_and-two-pow-sub-one, bit_or-lt-two-pow, bit_or_assoc, bit_or_comm,
+    bit_or_self, mul-two-pow-bit_or, test_bit, two-pow-le-two-pow
+from native.Bool use eqb, leb, ltb
+from native.Nat use div-mul-le_self, le-div_iff_mul-le
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- ============================================================================
+-- Bitwise-to-arithmetic helpers over ℕ
+-- ============================================================================
+
+pub sign_bit_vals : (s : ℕ) → (f32_sign_fp8 s ≡ 0) ⊎ (f32_sign_fp8 s ≡ 128)
+sign_bit_vals s =
+    let h = bit_and-two-pow 7 (s / 16777216) in
+    elim (test_bit (s / 16777216) 7) as (λ b. bit_and (s / 16777216) 128 ≡ cond b 128 0 → (f32_sign_fp8 s ≡ 0) ⊎ (f32_sign_fp8 s ≡ 128)) [
+      | true ↦ λ e. inr e
+      | false ↦ λ e. inl e
+    ] h
+
+pub bit_or_sign_idem : (sign u : ℕ) → bit_or (bit_or sign u) sign ≡ bit_or sign u
+bit_or_sign_idem sign u =
+    bit_or_comm (bit_or sign u) sign
+    ∙ sym (bit_or_assoc sign sign u)
+    ∙ ap (λ x. bit_or x u) (bit_or_self sign)
+
+pub bit_or_implicit_23 : (m : ℕ) → m < 8388608 → bit_or m 8388608 ≡ 8388608 + m
+bit_or_implicit_23 m hm =
+    bit_or_comm m 8388608 ∙ mul-two-pow-bit_or 23 1 m hm
+
+-- Antitonicity of division in denominator: if 0 < c <= b then a / b <= a / c.
+pub div_antitone_denom : (a b c : ℕ) → 0 < c → c ≤ b → a / b ≤ a / c
+div_antitone_denom a b c hc hcb =
+    let h1 : a / b * b ≤ a = div-mul-le_self a b in
+    let h2 : a / b * c ≤ a / b * b = grind only hcb in
+    (le-div_iff_mul-le hc).1 (omega only (h1, h2))
+
+-- Bounded shift helper: for r >= 5, (8388608 + m) / 2^r < 524288 when m < 8388608.
+e4_underflow_div : (m r : ℕ) → m < 8388608 → 5 ≤ r → (8388608 + m) / 2 ^ r < 524288
+e4_underflow_div m r hm hr =
+    let hp : 32 ≤ 2 ^ r = two-pow-le-two-pow 5 r hr in
+    let hd : (8388608 + m) / 2 ^ r ≤ (8388608 + m) / 32 = div_antitone_denom (8388608 + m) (2 ^ r) 32 omega hp in
+    omega only (hm, hd)
+
+-- Bounded shift helper: for r >= 4, (8388608 + m) / 2^r < 1048576 when m < 8388608.
+e5_underflow_div : (m r : ℕ) → m < 8388608 → 4 ≤ r → (8388608 + m) / 2 ^ r < 1048576
+e5_underflow_div m r hm hr =
+    let hp : 16 ≤ 2 ^ r = two-pow-le-two-pow 4 r hr in
+    let hd : (8388608 + m) / 2 ^ r ≤ (8388608 + m) / 16 = div_antitone_denom (8388608 + m) (2 ^ r) 16 omega hp in
+    omega only (hm, hd)
+
+-- ============================================================================
+-- Universal E4M3 equivalence: branchless s == upstream s for all s < 2^32
+-- ============================================================================
+
+e4m3_sub_case : (s exp_raw : ℕ)
+    → s < 2 ^ 32
+    → f32_exp_raw s ≡ exp_raw
+    → ((exp_raw ≡ 120) ⊎ (exp_raw ≡ 119) ⊎ (exp_raw ≡ 118) ⊎ (exp_raw ≡ 117))
+    → f32_to_e4m3_branchless s ≡ f32_to_e4m3_upstream s
+e4m3_sub_case s exp_raw hs hexp hcases =
+    let habs = bit_and-two-pow-sub-one 31 s in
+    let hmant = bit_and-two-pow-sub-one 23 s in
+    let hexp_mod = bit_and-two-pow-sub-one 8 (s / 8388608) in
+    let hm_lt : f32_mant s < 8388608 = omega only hmant in
+    let hsig = bit_or_implicit_23 (f32_mant s) hm_lt in
+    let hbit1 = bit_and-two-pow-sub-one 1 in
+    let hbit3 = bit_and-two-pow-sub-one 3 in
+    let hbit19 = bit_and-two-pow-sub-one 19 in
+    let hbit23 = bit_and-two-pow-sub-one 23 in
+    elim hcases [
+      | inl e120 ↦
+          let hmsk = bit_and-two-pow-sub-one 1 (bit_or (f32_mant s) 8388608) in
+          grind (hs, hexp, e120, habs, hmant, hexp_mod, hsig, hmsk, hbit1, hbit3, hbit19, hbit23, bit_or_comm)
+      | inr r1 ↦ elim r1 [
+          | inl e119 ↦
+              let hmsk = bit_and-two-pow-sub-one 2 (bit_or (f32_mant s) 8388608) in
+              grind (hs, hexp, e119, habs, hmant, hexp_mod, hsig, hmsk, hbit1, hbit3, hbit19, hbit23, bit_or_comm)
+          | inr r2 ↦ elim r2 [
+              | inl e118 ↦
+                  let hmsk = bit_and-two-pow-sub-one 3 (bit_or (f32_mant s) 8388608) in
+                  grind (hs, hexp, e118, habs, hmant, hexp_mod, hsig, hmsk, hbit1, hbit3, hbit19, hbit23, bit_or_comm)
+              | inr e117 ↦
+                  let hmsk = bit_and-two-pow-sub-one 4 (bit_or (f32_mant s) 8388608) in
+                  grind (hs, hexp, e117, habs, hmant, hexp_mod, hsig, hmsk, hbit1, hbit3, hbit19, hbit23, bit_or_comm)
+            ]
+        ]
+    ]
+
+pub e4m3_branchless_eq_upstream : (s : ℕ) → s < 2 ^ 32 → f32_to_e4m3_branchless s ≡ f32_to_e4m3_upstream s
+e4m3_branchless_eq_upstream s hs =
+    let habs = bit_and-two-pow-sub-one 31 s in
+    let hmant = bit_and-two-pow-sub-one 23 s in
+    let hexp_mod = bit_and-two-pow-sub-one 8 (s / 8388608) in
+    let exp_raw = f32_exp_raw s in
+    let hexp_lt : exp_raw < 256 = omega only hexp_mod in
+    let hm_lt : f32_mant s < 8388608 = omega only hmant in
+    let hsig = bit_or_implicit_23 (f32_mant s) hm_lt in
+    let c1 : (exp_raw ≤ 116) ⊎ ((117 ≤ exp_raw) × (exp_raw ≤ 120)) ⊎ ((121 ≤ exp_raw) × (exp_raw ≤ 134)) ⊎ (exp_raw ≡ 135) ⊎ ((136 ≤ exp_raw) × (exp_raw ≤ 254)) ⊎ (exp_raw ≡ 255) =
+      omega only hexp_lt in
+    elim c1 [
+      | inl hlo ↦
+          let rshift = 121 - exp_raw in
+          let hdiv = e4_underflow_div (f32_mant s) rshift hm_lt (omega only hlo) in
+          grind (hs, hlo, habs, hmant, hexp_mod, hsig, hdiv,
+                 bit_and-two-pow-sub-one 1, bit_and-two-pow-sub-one 3,
+                 bit_and-two-pow-sub-one 19, bit_and-two-pow-sub-one 23, bit_or_comm)
+      | inr r1 ↦ elim r1 [
+          | inl hsub ↦
+              let h4 : (exp_raw ≡ 120) ⊎ (exp_raw ≡ 119) ⊎ (exp_raw ≡ 118) ⊎ (exp_raw ≡ 117) = omega only hsub in
+              e4m3_sub_case s exp_raw hs refl h4
+          | inr r2 ↦ elim r2 [
+              | inl hnorm ↦
+                  let hu0 = mul-two-pow-bit_or 3 (exp_raw - 120) (f32_mant s / 1048576) (omega only hm_lt) in
+                  grind (hs, hnorm, habs, hmant, hexp_mod, hu0,
+                         bit_and-two-pow-sub-one 1, bit_and-two-pow-sub-one 19, bit_or_comm)
+              | inr r3 ↦ elim r3 [
+                  | inl h135 ↦
+                      let hu0 = mul-two-pow-bit_or 3 15 (f32_mant s / 1048576) (omega only hm_lt) in
+                      let hidem = bit_or_sign_idem (f32_sign_fp8 s) 126 in
+                      grind (hs, h135, habs, hmant, hexp_mod, hu0, hidem,
+                             bit_and-two-pow-sub-one 1, bit_and-two-pow-sub-one 19, bit_or_comm)
+                  | inr r4 ↦ elim r4 [
+                      | inl hovf ↦
+                          grind (hs, hovf, habs, hmant, hexp_mod, bit_and-two-pow-sub-one 1, bit_or_comm)
+                      | inr h255 ↦
+                          grind (hs, h255, habs, hmant, hexp_mod, bit_and-two-pow-sub-one 1, bit_or_comm)
+                    ]
+                ]
+            ]
+        ]
+    ]
+
+-- ============================================================================
+-- Universal E5M2 equivalence: branchless s == upstream s for all s < 2^32
+-- ============================================================================
+
+e5m2_sub_case : (s exp_raw : ℕ)
+    → s < 2 ^ 32
+    → f32_exp_raw s ≡ exp_raw
+    → ((exp_raw ≡ 112) ⊎ (exp_raw ≡ 111) ⊎ (exp_raw ≡ 110))
+    → f32_to_e5m2_branchless s ≡ f32_to_e5m2_upstream s
+e5m2_sub_case s exp_raw hs hexp hcases =
+    let habs = bit_and-two-pow-sub-one 31 s in
+    let hmant = bit_and-two-pow-sub-one 23 s in
+    let hexp_mod = bit_and-two-pow-sub-one 8 (s / 8388608) in
+    let hm_lt : f32_mant s < 8388608 = omega only hmant in
+    let hsig = bit_or_implicit_23 (f32_mant s) hm_lt in
+    let hbit1 = bit_and-two-pow-sub-one 1 in
+    let hbit2 = bit_and-two-pow-sub-one 2 in
+    let hbit20 = bit_and-two-pow-sub-one 20 in
+    let hbit23 = bit_and-two-pow-sub-one 23 in
+    elim hcases [
+      | inl e112 ↦
+          let hmsk = bit_and-two-pow-sub-one 1 (bit_or (f32_mant s) 8388608) in
+          grind (hs, hexp, e112, habs, hmant, hexp_mod, hsig, hmsk, hbit1, hbit2, hbit20, hbit23, bit_or_comm)
+      | inr r1 ↦ elim r1 [
+          | inl e111 ↦
+              let hmsk = bit_and-two-pow-sub-one 2 (bit_or (f32_mant s) 8388608) in
+              grind (hs, hexp, e111, habs, hmant, hexp_mod, hsig, hmsk, hbit1, hbit2, hbit20, hbit23, bit_or_comm)
+          | inr e110 ↦
+              let hmsk = bit_and-two-pow-sub-one 3 (bit_or (f32_mant s) 8388608) in
+              grind (hs, hexp, e110, habs, hmant, hexp_mod, hsig, hmsk, hbit1, hbit2, hbit20, hbit23, bit_or_comm)
+        ]
+    ]
+
+pub e5m2_branchless_eq_upstream : (s : ℕ) → s < 2 ^ 32 → f32_to_e5m2_branchless s ≡ f32_to_e5m2_upstream s
+e5m2_branchless_eq_upstream s hs =
+    let habs = bit_and-two-pow-sub-one 31 s in
+    let hmant = bit_and-two-pow-sub-one 23 s in
+    let hexp_mod = bit_and-two-pow-sub-one 8 (s / 8388608) in
+    let exp_raw = f32_exp_raw s in
+    let hexp_lt : exp_raw < 256 = omega only hexp_mod in
+    let hm_lt : f32_mant s < 8388608 = omega only hmant in
+    let hsig = bit_or_implicit_23 (f32_mant s) hm_lt in
+    let hidem = bit_or_sign_idem (f32_sign_fp8 s) 123 in
+    let c1 : (exp_raw ≤ 109) ⊎ ((110 ≤ exp_raw) × (exp_raw ≤ 112)) ⊎ ((113 ≤ exp_raw) × (exp_raw ≤ 141)) ⊎ (exp_raw ≡ 142) ⊎ (exp_raw ≡ 143) ⊎ ((144 ≤ exp_raw) × (exp_raw ≤ 254)) ⊎ (exp_raw ≡ 255) =
+      omega only hexp_lt in
+    elim c1 [
+      | inl hlo ↦
+          let rshift = 113 - exp_raw in
+          let hdiv = e5_underflow_div (f32_mant s) rshift hm_lt (omega only hlo) in
+          grind (hs, hlo, habs, hmant, hexp_mod, hsig, hdiv,
+                 bit_and-two-pow-sub-one 1, bit_and-two-pow-sub-one 2,
+                 bit_and-two-pow-sub-one 20, bit_and-two-pow-sub-one 23, bit_or_comm)
+      | inr r1 ↦ elim r1 [
+          | inl hsub ↦
+              let h3 : (exp_raw ≡ 112) ⊎ (exp_raw ≡ 111) ⊎ (exp_raw ≡ 110) = omega only hsub in
+              e5m2_sub_case s exp_raw hs refl h3
+          | inr r2 ↦ elim r2 [
+              | inl hnorm ↦
+                  let hu0 = mul-two-pow-bit_or 2 (exp_raw - 112) (f32_mant s / 2097152) (omega only hm_lt) in
+                  grind (hs, hnorm, habs, hmant, hexp_mod, hu0,
+                         bit_and-two-pow-sub-one 1, bit_and-two-pow-sub-one 20, bit_or_comm)
+              | inr r3 ↦ elim r3 [
+                  | inl h142 ↦
+                      let hu0 = mul-two-pow-bit_or 2 30 (f32_mant s / 2097152) (omega only hm_lt) in
+                      grind (hs, h142, habs, hmant, hexp_mod, hu0, hidem,
+                             bit_and-two-pow-sub-one 1, bit_and-two-pow-sub-one 20, bit_or_comm)
+                  | inr r4 ↦ elim r4 [
+                      | inl h143 ↦
+                          let hu0 = mul-two-pow-bit_or 2 31 (f32_mant s / 2097152) (omega only hm_lt) in
+                          grind (hs, h143, habs, hmant, hexp_mod, hu0, hidem,
+                                 bit_and-two-pow-sub-one 1, bit_and-two-pow-sub-one 20, bit_or_comm)
+                      | inr r5 ↦ elim r5 [
+                          | inl hovf ↦
+                              grind (hs, hovf, habs, hmant, hexp_mod, bit_and-two-pow-sub-one 1, bit_or_comm)
+                          | inr h255 ↦
+                              grind (hs, h255, habs, hmant, hexp_mod, bit_and-two-pow-sub-one 1, bit_or_comm)
+                        ]
+                    ]
+                ]
+            ]
+        ]
+    ]
+
+-- ============================================================================
+-- Range bounds: branchless FP8 results are strictly < 256 (fit in u8)
+-- ============================================================================
+
+pub e4m3_branchless_lt_256 : (s : ℕ) → s < 2 ^ 32 → f32_to_e4m3_branchless s < 256
+e4m3_branchless_lt_256 s hs =
+    let hsign = sign_bit_vals s in
+    let hsign_lt : f32_sign_fp8 s < 256 = omega only hsign in
+    let habs = bit_and-two-pow-sub-one 31 s in
+    let x = min (f32_abs s) 1138753536 in
+    let exp_f32 = x / 8388608 in
+    let e = min (max exp_f32 116) 121 in
+    let sh = 141 - e in
+    let base = cond (ltb x 1015021568) (bit_or (bit_and x 8388607) 8388608) (x - 1006632960) in
+    let lsb = bit_and (base / 2 ^ sh) 1 in
+    let round_bias = 2 ^ (sh - 1) - 1 in
+    let u = (base + round_bias + lsb) / 2 ^ sh in
+    let hbit1 = bit_and-two-pow-sub-one 1 (base / 2 ^ sh) in
+    let hbit23 = bit_and-two-pow-sub-one 23 x in
+    let hsig = bit_or_implicit_23 (bit_and x 8388607) (omega only hbit23) in
+    let hu_lt : u < 256 =
+      let c : (e ≡ 121) ⊎ (e ≡ 120) ⊎ (e ≡ 119) ⊎ (e ≡ 118) ⊎ (e ≡ 117) ⊎ (e ≡ 116) = omega in
+      elim c [
+        | inl h121 ↦ grind (h121, hbit1, hbit23, hsig)
+        | inr r1 ↦ elim r1 [
+            | inl h120 ↦ grind (h120, hbit1, hbit23, hsig)
+            | inr r2 ↦ elim r2 [
+                | inl h119 ↦ grind (h119, hbit1, hbit23, hsig)
+                | inr r3 ↦ elim r3 [
+                    | inl h118 ↦ grind (h118, hbit1, hbit23, hsig)
+                    | inr r4 ↦ elim r4 [
+                        | inl h117 ↦ grind (h117, hbit1, hbit23, hsig)
+                        | inr h116 ↦ grind (h116, hbit1, hbit23, hsig)
+                      ]
+                  ]
+              ]
+          ]
+      ] in
+    let hor = bit_or-lt-two-pow 8 (f32_sign_fp8 s) u hsign_lt hu_lt in
+    grind only (hor, habs)
+
+pub e5m2_branchless_lt_256 : (s : ℕ) → s < 2 ^ 32 → f32_to_e5m2_branchless s < 256
+e5m2_branchless_lt_256 s hs =
+    let hsign = sign_bit_vals s in
+    let hsign_lt : f32_sign_fp8 s < 256 = omega only hsign in
+    let habs = bit_and-two-pow-sub-one 31 s in
+    let x = min (f32_abs s) 1197473792 in
+    let exp_f32 = x / 8388608 in
+    let e = min (max exp_f32 109) 113 in
+    let sh = 134 - e in
+    let base = cond (ltb x 947912704) (bit_or (bit_and x 8388607) 8388608) (x - 939524096) in
+    let lsb = bit_and (base / 2 ^ sh) 1 in
+    let round_bias = 2 ^ (sh - 1) - 1 in
+    let u = (base + round_bias + lsb) / 2 ^ sh in
+    let hbit1 = bit_and-two-pow-sub-one 1 (base / 2 ^ sh) in
+    let hbit23 = bit_and-two-pow-sub-one 23 x in
+    let hsig = bit_or_implicit_23 (bit_and x 8388607) (omega only hbit23) in
+    let hu_lt : u < 256 =
+      let c : (e ≡ 113) ⊎ (e ≡ 112) ⊎ (e ≡ 111) ⊎ (e ≡ 110) ⊎ (e ≡ 109) = omega in
+      elim c [
+        | inl h113 ↦ grind (h113, hbit1, hbit23, hsig)
+        | inr r1 ↦ elim r1 [
+            | inl h112 ↦ grind (h112, hbit1, hbit23, hsig)
+            | inr r2 ↦ elim r2 [
+                | inl h111 ↦ grind (h111, hbit1, hbit23, hsig)
+                | inr r3 ↦ elim r3 [
+                    | inl h110 ↦ grind (h110, hbit1, hbit23, hsig)
+                    | inr h109 ↦ grind (h109, hbit1, hbit23, hsig)
+                  ]
+              ]
+          ]
+      ] in
+    let hor = bit_or-lt-two-pow 8 (f32_sign_fp8 s) u hsign_lt hu_lt in
+    grind only (hor, habs)

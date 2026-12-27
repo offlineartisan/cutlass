@@ -1,0 +1,7 @@
+-- SPDX-License-Identifier: BSD-3-Clause
+-- Re-export cutlass_base specifications (zero duplication).
+
+pub from Rattle.cutlass_base.specs use
+    f32_abs, f32_exp_raw, f32_mant, f32_sign_fp8,
+    f32_to_e4m3_branchless, f32_to_e4m3_upstream,
+    f32_to_e5m2_branchless, f32_to_e5m2_upstream

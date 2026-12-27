@@ -1,0 +1,63 @@
+-- SPDX-License-Identifier: BSD-3-Clause
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use bit_or, ℕ, ◌%◌, ◌*◌, ◌<◌, ◌^◌
+from Rattle.core.specs.Lemmas.Auto use auto, with_elements, with_powers
+from Rattle.cutlass_base.crate.needs use convert_f32_to_e4m3_scalar-returns-goal
+from native.Bits use bit_and-two-pow-sub-one, bit_laws, bit_or-lt-two-pow, two-pow-lt-two-pow
+from native.List use elements, get_elem?-eq-get_or, lengths
+from std.Logic use inl, inr
+from std.Path use ◌≡◌
+
+pub bit_or_lt_256 : (a b : ℕ) → a < 256 → b < 256 → bit_or a b < 256
+bit_or_lt_256 a b ha hb = bit_or-lt-two-pow 8 a b ha hb
+
+pub ruleset default_tactic =
+    ( auto, with_elements, with_powers, elements, lengths, get_elem?-eq-get_or
+    , bit_and-two-pow-sub-one, bit_laws, bit_or_lt_256 )
+
+pub convert_f32_to_e4m3_scalar-returns {𝓁} : convert_f32_to_e4m3_scalar-returns-goal {𝓁}
+convert_f32_to_e4m3_scalar-returns known =
+    elim known.after-if-exp_raw-ge121.branch [
+      | inl way ↦
+          grind (way.if-exp_raw-ge121.is, way.if-exp_raw-le134.is, way.u0.is,
+                 way.finish_e4m3_round.ensures.value, way.value-is)
+      | inr way ↦
+          elim way.if-exp_raw-lt121.branch [
+            | inl wsub ↦
+                elim wsub.if-rshift-lt32.branch [
+                  | inl wlt ↦
+                      let hlt : 2 ^ wsub.rshift.result < 2 ^ 32 =
+                        two-pow-lt-two-pow wsub.rshift.result 32 wlt.if-rshift-lt32.is in
+                      let hp : 1 * (2 ^ wsub.rshift.result) % (2 ^ 32) ≡ 2 ^ wsub.rshift.result =
+                        omega only hlt in
+                      grind (wsub.if-exp_raw-lt121.is, wsub.rshift.is, wlt.if-rshift-lt32.is,
+                             wlt.sig.is, wlt.mask.is, hp, wlt.sticky_bit.is, wlt.mant_s.is,
+                             wlt.u0.is, wlt.finish_e4m3_round-then-rshift-lt32.ensures.value,
+                             wlt.value-is, wsub.value-is, way.value-is)
+                  | inr wge ↦
+                      grind (wsub.if-exp_raw-lt121.is, wsub.rshift.is, wge.if-rshift-lt32.is,
+                             wge.finish_e4m3_round-else-rshift-lt32.ensures.value,
+                             wge.value-is, wsub.value-is, way.value-is)
+                ]
+            | inr wovf ↦
+                elim wovf.if-exp_raw-eq135.branch [
+                  | inl w135 ↦
+                      elim w135.if-mtmp-lt7.branch [
+                        | inl wlt7 ↦
+                            grind (wovf.if-exp_raw-lt121.is, w135.if-exp_raw-eq135.is,
+                                   w135.mtmp.is, wlt7.if-mtmp-lt7.is, wlt7.u0.is,
+                                   wlt7.finish_e4m3_round-then-mtmp-lt7.ensures.value,
+                                   wlt7.value-is, w135.value-is, wovf.value-is, way.value-is)
+                        | inr wge7 ↦
+                            grind (wovf.if-exp_raw-lt121.is, w135.if-exp_raw-eq135.is,
+                                   w135.mtmp.is, wge7.if-mtmp-lt7.is, wge7.value-is,
+                                   w135.value-is, wovf.value-is, way.value-is)
+                      ]
+                  | inr wne135 ↦
+                      grind (wovf.if-exp_raw-lt121.is, wne135.if-exp_raw-eq135.is,
+                             wne135.value-is, wovf.value-is, way.value-is)
+                ]
+          ]
+    ]
